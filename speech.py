@@ -19,6 +19,65 @@ from AppKit import *
 speaking = False
 speaknick = False
 synthesizer = None
+# The message queue and the synthesizer delegate. Kept as module globals so
+# the delegate survives past load() (setDelegate_ does not retain it) and so
+# the queue is reachable from the delegate callback.
+queue = None
+delegate = None
+
+
+class SpeechQueue(object):
+   '''Ordered, non-interrupting queue for the speech synthesizer.
+
+   NSSpeechSynthesizer.startSpeakingString_ interrupts whatever is currently
+   being spoken, so rapid incoming lines used to talk over each other (issue
+   #6). This class keeps the messages in order and only hands the next one to
+   the synthesizer once the previous one has finished speaking.
+
+   The actual speaking is delegated to the ``speak`` callable so that this
+   ordering/queueing logic stays free of any ObjC/Colloquy dependency and can
+   be unit tested without the runtime.
+   '''
+
+   def __init__(self, speak):
+      self._speak = speak
+      self._pending = []
+      self._busy = False
+
+   def enqueue(self, text):
+      '''Add text to the queue, starting it immediately if nothing is
+         currently being spoken.'''
+      self._pending.append(text)
+      self._speak_next()
+
+   def finished(self):
+      '''Signal that the synthesizer finished the current utterance and the
+         next queued message (if any) may be spoken.'''
+      self._busy = False
+      self._speak_next()
+
+   def _speak_next(self):
+      if self._busy or not self._pending:
+         return
+      self._busy = True
+      self._speak(self._pending.pop(0))
+
+
+# Define the NSSpeechSynthesizer delegate class. Defining an ObjC subclass
+# more than once (e.g. on /reload plugins, which re-executes this module)
+# makes the ObjC runtime raise "ColloquySpeechDelegate is overriding existing
+# Objective-C class". Guard against that by reusing the already-registered
+# class if it exists, and only defining it the first time (issue #6).
+try:
+   ColloquySpeechDelegate = objc.lookUpClass('ColloquySpeechDelegate')
+except objc.error:
+   class ColloquySpeechDelegate(NSObject):
+      def speechSynthesizer_didFinishSpeaking_(self, sender, success):
+         '''Called by NSSpeechSynthesizer when an utterance finishes; let the
+            queue move on to the next message.'''
+         if queue is not None:
+            queue.finished()
+
 
 def voices():
    '''return a list of available voices'''
@@ -39,17 +98,24 @@ def setvoice(voice):
    return False
 
 def say(txt):
-   '''say the specified text'''
-   synthesizer.startSpeakingString_(txt)
+   '''queue the specified text to be spoken (see SpeechQueue)'''
+   if queue is not None:
+      queue.enqueue(txt)
 
 def load( scriptFilePath ):
    '''colloquy calls this function on plugin load
 
-      setup the synthesizer object
+      setup the synthesizer object, its delegate and the message queue
    '''
-   global synthesizer
+   global synthesizer, delegate, queue
    voice = NSSpeechSynthesizer.defaultVoice()
    synthesizer = NSSpeechSynthesizer.alloc().initWithVoice_(voice)
+   # Wire up the delegate so we get notified when speech finishes, and route
+   # all speaking through the queue so messages no longer interrupt one
+   # another (issue #6).
+   delegate = ColloquySpeechDelegate.new()
+   synthesizer.setDelegate_(delegate)
+   queue = SpeechQueue(lambda text: synthesizer.startSpeakingString_(text))
 
 def processUserCommand( command, arguments, connection, view ):
    '''handle commands entered by the user'''
